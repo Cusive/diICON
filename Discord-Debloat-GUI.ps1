@@ -116,7 +116,7 @@ $optionsFile    = Join-Path $env:APPDATA "Discord Debloater\options.json"
 # https://discord.com/). The window only shows a note when it is newer than this script. Nothing is downloaded or run.
 $updateUrl      = "https://raw.githubusercontent.com/Cusive/diICON/refs/heads/main/version.txt"
 $appTitle       = "Discord Debloater by Xaros"
-$version        = "1.5.5"   # shown in the window, the banner and the log (bump it on every release)
+$version        = "1.6.1"   # shown in the window, the banner and the log (bump it on every release)
 $quietSeconds   = 20      # no file changes in the Discord folder for this long = idle
 $maxWaitSeconds = 300     # give up waiting for an update after this long
 $totalSteps     = 6
@@ -1744,7 +1744,7 @@ function Restore-DiscordSettings {
 }
 
 function Get-Options {
-    $o = [PSCustomObject]@{ PerfFix = $false; DisableKeybinds = $false; AutoDebloat = $false; QuietHelpers = $false }
+    $o = [PSCustomObject]@{ PerfFix = $false; DisableKeybinds = $false; AutoDebloat = $false; QuietHelpers = $false; Client = "" }
     try {
         if (Test-Path $optionsFile) {
             $j = Get-Content -LiteralPath $optionsFile -Raw | ConvertFrom-Json
@@ -1752,18 +1752,20 @@ function Get-Options {
             if ($j.DisableKeybinds -eq $true) { $o.DisableKeybinds = $true }
             if ($j.AutoDebloat -eq $true)     { $o.AutoDebloat = $true }
             if ($j.QuietHelpers -eq $true)    { $o.QuietHelpers = $true }
+            if (@("classic", "phoenix") -contains [string]$j.Client) { $o.Client = [string]$j.Client }
         }
     } catch {}
     $o
 }
 
-function Save-Options($perfFix, $disableKeybinds, $autoDebloat = $null, $quietHelpers = $null) {
+function Save-Options($perfFix, $disableKeybinds, $autoDebloat = $null, $quietHelpers = $null, $client = $null) {
     try {
         $cur   = Get-Options
         $auto  = if ($null -eq $autoDebloat)  { $cur.AutoDebloat }  else { [bool]$autoDebloat }    # not given: keep it
         $quiet = if ($null -eq $quietHelpers) { $cur.QuietHelpers } else { [bool]$quietHelpers }
+        $cl    = if ($null -eq $client) { $cur.Client } else { [string]$client }
         New-Item -ItemType Directory -Path (Split-Path $optionsFile) -Force | Out-Null
-        [PSCustomObject]@{ PerfFix = [bool]$perfFix; DisableKeybinds = [bool]$disableKeybinds; AutoDebloat = [bool]$auto; QuietHelpers = [bool]$quiet } |
+        [PSCustomObject]@{ PerfFix = [bool]$perfFix; DisableKeybinds = [bool]$disableKeybinds; AutoDebloat = [bool]$auto; QuietHelpers = [bool]$quiet; Client = $cl } |
             ConvertTo-Json | Set-Content -LiteralPath $optionsFile -Encoding UTF8
     } catch {}
 }
@@ -2679,6 +2681,118 @@ function Invoke-GuiAction($what) {
     }
 }
 
+# ---------------- Animations and the client selector ----------------
+# Everything that moves is driven by ONE timer. $script:av holds the values as they are drawn right now,
+# $script:tg the values they are heading to; every tick moves each value part of the way (it slows down as it
+# arrives). When everything has arrived the timer stops, so nothing runs while the window sits still.
+#   seg    where the highlight of the client selector is (0 = Classic, 204 = Phoenix)
+#   keys   height of the keybind row (0 while the performance fix is not ticked)
+#   gh     height of the group of settings that belong to the chosen client
+#   slide  how far the group is still sliding in from the right after a switch
+
+# a rounded rectangle, for the selector
+function Get-RoundPath([single]$x, [single]$y, [single]$w, [single]$h, [single]$r) {
+    $p = New-Object System.Drawing.Drawing2D.GraphicsPath
+    $d = $r * 2
+    $p.AddArc($x, $y, $d, $d, 180, 90)
+    $p.AddArc($x + $w - $d, $y, $d, $d, 270, 90)
+    $p.AddArc($x + $w - $d, $y + $h - $d, $d, $d, 0, 90)
+    $p.AddArc($x, $y + $h - $d, $d, $d, 90, 90)
+    $p.CloseFigure()
+    $p
+}
+
+# less flicker while things move
+function Set-DoubleBuffered($control) {
+    try {
+        $control.GetType().GetProperty("DoubleBuffered", [System.Reflection.BindingFlags]"Instance,NonPublic").SetValue($control, $true, $null)
+    } catch {}
+}
+
+# Which client Discord is set to open: Discord's own launcher_settings.toml says "phoenix" or not
+function Get-DetectedClient {
+    try {
+        # Phoenix only counts when its program folder is really there (the setting alone is not enough)
+        if (@(Get-PhoenixFolders).Count -eq 0) { return "classic" }
+        $toml = Join-Path $discordRoot "launcher_settings.toml"
+        if ((Test-Path -LiteralPath $toml) -and ((Get-Content -LiteralPath $toml -Raw -ErrorAction Stop) -match 'distribution\s*=\s*"phoenix"')) { return "phoenix" }
+    } catch {}
+    return "classic"
+}
+
+function Get-GroupHeight {
+    if ($script:client -eq "phoenix") { return 62.0 }
+    return (26.0 + [double]$script:tg["keys"])
+}
+
+# Puts every control where the current animated values say it belongs
+function Update-OptionsLayout {
+    $gh = [int][Math]::Round($script:av["gh"])
+    $script:grpHost.Height  = $gh
+    $script:keysClip.Height = [int][Math]::Round($script:av["keys"])
+    $active = if ($script:client -eq "phoenix") { $script:grpPhoenix } else { $script:grpClassic }
+    $active.Left = [int][Math]::Round($script:av["slide"])
+    $script:optLine.Top = 64 + $gh + 6
+    $script:chkAuto.Top = 64 + $gh + 14
+    $cardH = 64 + $gh + 14 + 26 + 12
+    $script:optCard.Height = $cardH
+    $y = 336 + $cardH + 12
+    $script:lblStatus.Top = $y
+    $script:barProg.Top   = $y + 26
+    $script:btnDiag.Top   = $y + 52
+    $script:btnRemove.Top = $y + 52
+    $h = $y + 52 + 26 + 16
+    if ($script:mainForm.ClientSize.Height -ne $h) { $script:mainForm.ClientSize = New-Object System.Drawing.Size(480, $h) }
+    $script:seg.Invalidate()
+}
+
+function Start-Animation {
+    if ($script:animTimer -and -not $script:animTimer.Enabled) { $script:animTimer.Start() }
+}
+
+function Step-Animation {
+    try {
+        $moving = $false
+        foreach ($k in @("seg", "keys", "gh", "slide")) {
+            $d = [double]$script:tg[$k] - [double]$script:av[$k]
+            if ([Math]::Abs($d) -lt 0.6) { $script:av[$k] = [double]$script:tg[$k] }
+            else { $script:av[$k] = [double]$script:av[$k] + $d * 0.28; $moving = $true }
+        }
+        # the window fades in when it opens
+        if ($script:mainForm.Opacity -lt 1) {
+            $script:mainForm.Opacity = [Math]::Min(1.0, $script:mainForm.Opacity + 0.1)
+            $moving = $true
+        }
+        Update-OptionsLayout
+        if (-not $moving) { $script:animTimer.Stop() }
+    } catch {
+        # an animation must never get in the way: show everything as it should be and stop
+        try { $script:animTimer.Stop() } catch {}
+        try { $script:mainForm.Opacity = 1.0 } catch {}
+        try { foreach ($k in @("seg", "keys", "gh", "slide")) { $script:av[$k] = [double]$script:tg[$k] }; Update-OptionsLayout } catch {}
+    }
+}
+
+# Switches between Classic and Phoenix: the highlight slides over, the settings of that client slide in
+function Set-Client([string]$name, [bool]$animate = $true) {
+    if ($animate -and ($script:client -eq $name)) { return }
+    $script:client = $name
+    $script:grpClassic.Visible = ($name -ne "phoenix")
+    $script:grpPhoenix.Visible = ($name -eq "phoenix")
+    $script:tg["seg"] = $(if ($name -eq "phoenix") { 204.0 } else { 0.0 })
+    $script:tg["gh"]  = Get-GroupHeight
+    if ($animate) {
+        $script:av["slide"] = 60.0
+        $script:tg["slide"] = 0.0
+        $o = Get-Options
+        Save-Options $o.PerfFix $o.DisableKeybinds $o.AutoDebloat $o.QuietHelpers $name
+        Start-Animation
+    } else {
+        foreach ($k in @("seg", "gh", "slide")) { $script:av[$k] = [double]$script:tg[$k] }
+        Update-OptionsLayout
+    }
+}
+
 function Show-MainWindow {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -2746,34 +2860,125 @@ function Show-MainWindow {
     $script:btnUndo = New-SmallButton $script:btnDebloat.Parent "Undo" 266 54 76 26
     $script:btnUndo.Add_Click({ Invoke-GuiAction "undo" })
 
-    # ---- Options ----
-    $null = New-Label $f "OPTIONS" 22 316 $script:cGray 8 $true
-    $optCard = New-Object System.Windows.Forms.Panel
-    $optCard.Location  = New-Object System.Drawing.Point(20, 336)
-    $optCard.Size      = New-Object System.Drawing.Size(440, 124)
-    $optCard.BackColor = $script:cCard
-    $f.Controls.Add($optCard)
-    $line = New-Object System.Windows.Forms.Panel
-    $line.Location  = New-Object System.Drawing.Point(16, 62)
-    $line.Size      = New-Object System.Drawing.Size(408, 1)
-    $line.BackColor = [System.Drawing.Color]::FromArgb(60, 62, 68)
-    $optCard.Controls.Add($line)
-
-    # Optional performance fix (version.dll + config.ini by k3rnelpan1c5750), applied on every debloat
+    # ---- Settings: pick the client, then only the settings that belong to it are shown ----
     $opt = Get-Options
-    $script:chkPerf = New-Check $optCard "Performance fix (recommended) by k3rnelpan1c5750" 16 12
-    $script:chkKeys = New-Check $optCard "Also stop keybind polling (push-to-talk stops working)" 38 36
+    $script:client = $(if ($opt.Client) { $opt.Client } else { Get-DetectedClient })
+    $script:av = @{ seg = 0.0; keys = 0.0; gh = 0.0; slide = 0.0 }
+    $script:tg = @{ seg = 0.0; keys = $(if ($opt.PerfFix) { 24.0 } else { 0.0 }); gh = 0.0; slide = 0.0 }
+
+    $null = New-Label $f "SETTINGS" 22 316 $script:cGray 8 $true
+    $script:optCard = New-Object System.Windows.Forms.Panel
+    $script:optCard.Location  = New-Object System.Drawing.Point(20, 336)
+    $script:optCard.Size      = New-Object System.Drawing.Size(440, 160)
+    $script:optCard.BackColor = $script:cCard
+    $f.Controls.Add($script:optCard)
+
+    $detected = Get-DetectedClient
+    $null = New-Label $script:optCard "Which Discord do you use?  (detected: $(if ($detected -eq 'phoenix') { 'Phoenix' } else { 'Classic' }))" 16 8 $script:cGray 8 $false
+
+    # The selector: one panel, drawn by hand so the highlight can slide
+    $script:seg = New-Object System.Windows.Forms.Panel
+    $script:seg.Location  = New-Object System.Drawing.Point(16, 26)
+    $script:seg.Size      = New-Object System.Drawing.Size(408, 30)
+    $script:seg.BackColor = $script:cCard
+    $script:seg.Cursor    = Get-SystemCursor 32649
+    $script:optCard.Controls.Add($script:seg)
+    $script:seg.Add_Paint({
+        param($s, $e)
+        try {
+            $g = $e.Graphics
+            $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+            $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::ClearTypeGridFit
+            $w = [single]$s.Width
+            $h = [single]$s.Height
+            $half = $w / 2
+            $track = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(30, 31, 34))
+            $path = Get-RoundPath 0 0 ($w - 1) ($h - 1) 8
+            $g.FillPath($track, $path)
+            $path.Dispose()
+            $hi = New-Object System.Drawing.SolidBrush($script:cBlurple)
+            $path = Get-RoundPath ([single]$script:av["seg"] + 3) 3 ($half - 6) ($h - 7) 6
+            $g.FillPath($hi, $path)
+            $path.Dispose()
+            $fmt = New-Object System.Drawing.StringFormat
+            $fmt.Alignment     = [System.Drawing.StringAlignment]::Center
+            $fmt.LineAlignment = [System.Drawing.StringAlignment]::Center
+            $font  = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+            $on    = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::White)
+            $off   = New-Object System.Drawing.SolidBrush($script:cGray)
+            $left  = ([double]$script:av["seg"] -lt ($half / 2))
+            $g.DrawString("Classic", $font, $(if ($left) { $on } else { $off }), (New-Object System.Drawing.RectangleF(0, 0, $half, $h)), $fmt)
+            $g.DrawString("Phoenix", $font, $(if ($left) { $off } else { $on }), (New-Object System.Drawing.RectangleF($half, 0, $half, $h)), $fmt)
+            foreach ($d in @($track, $hi, $on, $off, $font, $fmt)) { $d.Dispose() }
+        } catch {}
+    })
+    $script:seg.Add_MouseClick({
+        param($s, $e)
+        Set-Client $(if ($e.X -lt ($s.Width / 2)) { "classic" } else { "phoenix" })
+    })
+
+    # The settings of the chosen client. Both groups sit in one host that cuts off what slides in.
+    $script:grpHost = New-Object System.Windows.Forms.Panel
+    $script:grpHost.Location  = New-Object System.Drawing.Point(16, 64)
+    $script:grpHost.Size      = New-Object System.Drawing.Size(408, 50)
+    $script:grpHost.BackColor = $script:cCard
+    $script:optCard.Controls.Add($script:grpHost)
+
+    # Classic: the performance fix (version.dll + config.ini by k3rnelpan1c5750, applied on every debloat)
+    $script:grpClassic = New-Object System.Windows.Forms.Panel
+    $script:grpClassic.Location  = New-Object System.Drawing.Point(0, 0)
+    $script:grpClassic.Size      = New-Object System.Drawing.Size(408, 70)
+    $script:grpClassic.BackColor = $script:cCard
+    $script:grpHost.Controls.Add($script:grpClassic)
+    $script:chkPerf = New-Check $script:grpClassic "Performance fix (recommended)" 0 2
+    $by = New-Label $script:grpClassic "by k3rnelpan1c5750" 0 5 $script:cGray 8 $false
+    $by.AutoSize  = $false
+    $by.Size      = New-Object System.Drawing.Size(150, 18)
+    $by.Location  = New-Object System.Drawing.Point(258, 5)
+    $by.TextAlign = "TopRight"
+
+    # the keybind row grows out of the performance fix when it is ticked, and folds away when it is not
+    $script:keysClip = New-Object System.Windows.Forms.Panel
+    $script:keysClip.Location  = New-Object System.Drawing.Point(22, 26)
+    $script:keysClip.Size      = New-Object System.Drawing.Size(380, 0)
+    $script:keysClip.BackColor = $script:cCard
+    $script:grpClassic.Controls.Add($script:keysClip)
+    $script:chkKeys = New-Check $script:keysClip "Stop keybind polling (push-to-talk stops working)" 0 0
     $script:chkPerf.Checked = $opt.PerfFix
     $script:chkKeys.Checked = $opt.DisableKeybinds
     $script:chkKeys.Enabled = $opt.PerfFix
     $script:chkPerf.Add_CheckedChanged({
         $script:chkKeys.Enabled = $script:chkPerf.Checked
         Save-Options $script:chkPerf.Checked $script:chkKeys.Checked
+        $script:tg["keys"] = $(if ($script:chkPerf.Checked) { 24.0 } else { 0.0 })
+        $script:tg["gh"]   = Get-GroupHeight
+        Start-Animation
     })
     $script:chkKeys.Add_CheckedChanged({ Save-Options $script:chkPerf.Checked $script:chkKeys.Checked })
 
-    # Optional: a quiet debloat at sign-in (only while Discord is closed)
-    $script:chkAuto = New-Check $optCard "Also debloat in the background when I sign in" 16 72
+    # Phoenix: switch off its two helper programs. Applied on the next debloat.
+    $script:grpPhoenix = New-Object System.Windows.Forms.Panel
+    $script:grpPhoenix.Location  = New-Object System.Drawing.Point(0, 0)
+    $script:grpPhoenix.Size      = New-Object System.Drawing.Size(408, 70)
+    $script:grpPhoenix.BackColor = $script:cCard
+    $script:grpHost.Controls.Add($script:grpPhoenix)
+    $script:chkHelpers = New-Check $script:grpPhoenix "Switch off Discord Clips and the crash reporter" 0 2
+    $script:chkHelpers.Checked = $opt.QuietHelpers
+    $script:chkHelpers.Add_CheckedChanged({
+        $o = Get-Options
+        Save-Options $o.PerfFix $o.DisableKeybinds $o.AutoDebloat $script:chkHelpers.Checked
+    })
+    $hint = New-Label $script:grpPhoenix "Phoenix has very little that is safe to remove, so these two helper programs are the part that can go." 22 28 $script:cGray 8 $false
+    $hint.AutoSize = $false
+    $hint.Size     = New-Object System.Drawing.Size(384, 32)
+
+    # For both clients: the quiet check at sign-in (only while Discord is closed)
+    $script:optLine = New-Object System.Windows.Forms.Panel
+    $script:optLine.Location  = New-Object System.Drawing.Point(16, 120)
+    $script:optLine.Size      = New-Object System.Drawing.Size(408, 1)
+    $script:optLine.BackColor = [System.Drawing.Color]::FromArgb(60, 62, 68)
+    $script:optCard.Controls.Add($script:optLine)
+    $script:chkAuto = New-Check $script:optCard "Debloat in the background at sign-in" 16 128
     $script:chkAuto.Checked = $opt.AutoDebloat
     $script:chkAutoBusy = $false
     $script:chkAuto.Add_CheckedChanged({
@@ -2786,28 +2991,22 @@ function Show-MainWindow {
         Set-AutoDebloat $script:chkAuto.Checked
     })
 
-    # Optional: switch off Discord Clips and the crash reporter (Discord Phoenix). Applied on the next debloat.
-    $script:chkHelpers = New-Check $optCard "Also switch off Discord Clips and the crash reporter (Phoenix)" 16 96
-    $script:chkHelpers.Checked = $opt.QuietHelpers
-    $script:chkHelpers.Add_CheckedChanged({
-        $o = Get-Options
-        Save-Options $o.PerfFix $o.DisableKeybinds $o.AutoDebloat $script:chkHelpers.Checked
-    })
-
-    # Hover text: what the fix does and what to watch out for
+    # Hover text: what each setting does and what to watch out for
     $script:tip = New-Object System.Windows.Forms.ToolTip
     $script:tip.AutoPopDelay = 20000
-    $script:tip.SetToolTip($script:chkPerf, "Adds version.dll + config.ini to Discord's newest app-* folder, and again after every Discord update.`nTrims Discord's memory, keeps its priority at Normal and stops it boosting its own threads.`nApplied the next time you debloat. On very weak PCs it can cause audio glitches: untick it if that happens.")
+    $script:tip.SetToolTip($script:chkPerf, "Adds version.dll + config.ini (by k3rnelpan1c5750) to Discord's newest app-* folder, and again after every Discord update.`nTrims Discord's memory, keeps its priority at Normal and stops it boosting its own threads.`nApplied the next time you debloat. On very weak PCs it can cause audio glitches: untick it if that happens.`nWorks with the classic client only.")
     $script:tip.SetToolTip($script:chkHelpers, "Discord Phoenix starts two small helper programs: Discord Clips (the Clips feature, about 10 MB of memory) and the crash reporter.`nThis renames them so they never start. Clips then does not work and crash reports are not sent.`nA Phoenix update brings them back, so it is repeated on every debloat. Unticking gives them back on the next debloat.`nClick Debloat now to apply the change right away.")
     $script:tip.SetToolTip($script:btnPreview, "Shows what Debloat now would delete and how much space it frees.`nNothing is deleted.")
     $script:tip.SetToolTip($script:chkAuto, "When you sign in to Windows, a quiet check looks at Discord. If Discord is closed and has been updated, it is debloated in the background.`nIt never starts Discord, never installs it, shows no window and never touches the taskbar. It shows up in Task Manager > Startup apps.`nNeeds Install first.")
     $script:tip.SetToolTip($script:chkKeys, "Stops Discord's constant keyboard/mouse polling (less CPU use).`nDiscord's global keybinds, including push-to-talk, do not work while this is on.")
+    $script:tip.SetToolTip($script:seg, "Pick the Discord you use: its own settings are shown below.`nThis only chooses which settings you see. Which client Discord opens is set in Discord's own settings.`nSettings of the other client keep their value.")
 
-    # ---- Status and progress ----
+    # ---- Status and progress (their position follows the settings card) ----
     $status = New-Label $f "Ready." 20 472 $script:cGray 9 $false
     $status.AutoSize     = $false
     $status.AutoEllipsis = $true
     $status.Size         = New-Object System.Drawing.Size(440, 22)
+    $script:lblStatus = $status
 
     $bar = New-Object System.Windows.Forms.ProgressBar
     $bar.Location = New-Object System.Drawing.Point(20, 498)
@@ -2815,6 +3014,7 @@ function Show-MainWindow {
     $bar.Minimum  = 0
     $bar.Maximum  = 100
     $f.Controls.Add($bar)
+    $script:barProg = $bar
 
     # ---- Footer: two small, quiet buttons ----
     # Copy diagnostics: version, Windows, Discord and the last log lines, for support
@@ -2842,10 +3042,22 @@ function Show-MainWindow {
     $script:btnRemove.Add_Click({ Invoke-GuiAction "remove" })
     $f.Add_FormClosing({ param($sender, $e) if ($script:busy) { $e.Cancel = $true } })
 
+    # The chosen client's settings are shown at once (no animation yet), then the window fades in
+    foreach ($c in @($f, $script:optCard, $script:grpHost, $script:grpClassic, $script:grpPhoenix, $script:keysClip, $script:seg)) { Set-DoubleBuffered $c }
+    $script:av["keys"] = [double]$script:tg["keys"]
+    Set-Client $script:client $false
+    $f.Opacity = 0.0
+    $script:animTimer = New-Object System.Windows.Forms.Timer
+    $script:animTimer.Interval = 15
+    $script:animTimer.Add_Tick({ Step-Animation })
+    $f.Add_Load({ Start-Animation })
+    $f.Add_FormClosed({ try { $script:animTimer.Stop(); $script:animTimer.Dispose() } catch {} })
+
     # Once the window is really open, tell the first copy (started by hand) that it can close
     $f.Add_Shown({
         Show-WindowNow $script:mainForm
         $script:mainForm.Activate()
+        Start-Animation
         Write-Host "gui: window is open"
     })
 
