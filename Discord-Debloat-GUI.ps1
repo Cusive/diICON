@@ -116,7 +116,7 @@ $optionsFile    = Join-Path $env:APPDATA "Discord Debloater\options.json"
 # https://discord.com/). The window only shows a note when it is newer than this script. Nothing is downloaded or run.
 $updateUrl      = "https://raw.githubusercontent.com/Cusive/diICON/refs/heads/main/version.txt"
 $appTitle       = "Discord Debloater by Xaros"
-$version        = "1.5.3"   # shown in the window, the banner and the log (bump it on every release)
+$version        = "1.5.5"   # shown in the window, the banner and the log (bump it on every release)
 $quietSeconds   = 20      # no file changes in the Discord folder for this long = idle
 $maxWaitSeconds = 300     # give up waiting for an update after this long
 $totalSteps     = 6
@@ -536,12 +536,12 @@ function Get-DiscordAppFolder {
 # Lenient on purpose: "not installed" makes the script wipe and reinstall Discord, so a small change in
 # Discord's file layout must never look like "not installed".
 function Test-DiscordInstalled {
+    # Discord Phoenix lives in its own phoenix-* folder, next to the classic app or on its own (then there may be
+    # no Update.exe at all). Either way Discord is installed, so this is checked first.
+    if (Get-ChildItem -Path $discordRoot -Directory -Filter "phoenix-*" -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName "Discord.exe") } | Select-Object -First 1) { return $true }
     if (-not (Test-Path $updaterExe)) { return $false }
-    if (Find-ValidDiscordFolder) { return $true }
-    # Discord Phoenix lives in its own phoenix-* folder, next to the classic app or one day instead of it.
-    # That must never look like "not installed" either.
-    [bool](Get-ChildItem -Path $discordRoot -Directory -Filter "phoenix-*" -ErrorAction SilentlyContinue |
-        Where-Object { Test-Path (Join-Path $_.FullName "Discord.exe") } | Select-Object -First 1)
+    [bool](Find-ValidDiscordFolder)
 }
 
 # Strict: used to know when the Discord installer is really done
@@ -1931,7 +1931,7 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
         # Discord Phoenix keeps its data (accounts, clips) inside Discord's folder, and that folder is wiped below.
         # With Phoenix there the install is only incomplete, not missing, so nothing is wiped.
         if ((@(Get-PhoenixFolders).Count -gt 0) -or (Test-Path (Join-Path $discordRoot "phoenix"))) {
-            throw "Discord looks incomplete, but Discord Phoenix is installed, so nothing is wiped. If Discord does not start, reinstall it from discord.com/download."
+            throw "Some Discord Phoenix files were found, but Discord itself looks incomplete. Nothing was wiped. Reinstall Discord from discord.com/download, open it once, then try again."
         }
         $stamp = Join-Path $env:TEMP "Discord-Debloater-reinstall.stamp"
         if ((Test-Path $stamp) -and (((Get-Date) - (Get-Item $stamp).LastWriteTime).TotalMinutes -lt 15)) {
@@ -2016,10 +2016,12 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
     Write-Step 3 "Locating the newest app folder"
     $app = Get-DiscordAppFolder
     $phoenixOnly = $false
+    $script:phoenixOnly = $false
     if (-not $app) {
         # no classic app folder is fine when only Discord Phoenix is installed: there is just nothing to clean
         if (@(Get-PhoenixFolders).Count -eq 0) { throw "No app-* folder with a Discord.exe found in $discordRoot" }
         $phoenixOnly = $true
+        $script:phoenixOnly = $true
         $appPath = $null
         $sizeBefore = [long]0
         Write-Info "Only Discord Phoenix is installed, so there is no classic app folder to clean"
@@ -2249,28 +2251,56 @@ function New-Label($parent, [string]$text, [int]$x, [int]$y, $color, [single]$si
     $l
 }
 
-# One option: a card with a button, a coloured note next to it and a short description. Returns the button.
-function New-Card($parent, [int]$y, [string]$title, [string]$tag, $tagColor, [string]$desc) {
+# One option: a card with a coloured edge, a button, a coloured note next to it and a short description. Returns the button.
+function New-Card($parent, [int]$y, [string]$title, [string]$tag, $tagColor, [string]$desc, $accent = $null) {
     $p = New-Object System.Windows.Forms.Panel
     $p.Location  = New-Object System.Drawing.Point(20, $y)
-    $p.Size      = New-Object System.Drawing.Size(420, 84)
+    $p.Size      = New-Object System.Drawing.Size(440, 88)
     $p.BackColor = $script:cCard
     $parent.Controls.Add($p)
 
+    if ($accent) {
+        $edge = New-Object System.Windows.Forms.Panel
+        $edge.Dock      = "Left"
+        $edge.Width     = 4
+        $edge.BackColor = $accent
+        $p.Controls.Add($edge)
+    }
+
     $b = New-Object System.Windows.Forms.Button
     $b.Text      = $title
-    $b.Location  = New-Object System.Drawing.Point(12, 12)
-    $b.Size      = New-Object System.Drawing.Size(120, 34)
+    $b.Location  = New-Object System.Drawing.Point(18, 14)
+    $b.Size      = New-Object System.Drawing.Size(132, 36)
     $b.FlatStyle = "Flat"
     $b.FlatAppearance.BorderSize = 0
+    $b.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(71, 82, 196)
+    $b.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(60, 69, 165)
     $b.BackColor = $script:cBlurple
     $b.ForeColor = [System.Drawing.Color]::White
     $b.Font      = New-Object System.Drawing.Font("Segoe UI", 10, [System.Drawing.FontStyle]::Bold)
     $b.Cursor    = Get-SystemCursor 32649
     $p.Controls.Add($b)
 
-    if ($tag) { $null = New-Label $p $tag 144 20 $tagColor 9 $true }
-    $null = New-Label $p $desc 12 56 $script:cGray 9 $false
+    if ($tag) { $null = New-Label $p $tag 162 23 $tagColor 9 $true }
+    $null = New-Label $p $desc 18 60 $script:cGray 9 $false
+    $b
+}
+
+# A small flat button (secondary action): grey outline, lighter while the mouse is over it
+function New-SmallButton($parent, [string]$text, [int]$x, [int]$y, [int]$w, [int]$h, [single]$size = 9) {
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $text
+    $b.Location  = New-Object System.Drawing.Point($x, $y)
+    $b.Size      = New-Object System.Drawing.Size($w, $h)
+    $b.FlatStyle = "Flat"
+    $b.FlatAppearance.BorderColor        = [System.Drawing.Color]::FromArgb(78, 80, 88)
+    $b.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(64, 66, 73)
+    $b.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(52, 54, 60)
+    $b.BackColor = $parent.BackColor
+    $b.ForeColor = [System.Drawing.Color]::White
+    $b.Font      = New-Object System.Drawing.Font("Segoe UI", $size)
+    $b.Cursor    = Get-SystemCursor 32649
+    $parent.Controls.Add($b)
     $b
 }
 
@@ -2611,8 +2641,9 @@ function Invoke-GuiDebloat {
     } catch { $script:status = "stopped"; $script:err = $_.Exception.Message }
     switch ($script:status) {
         "done"              {
-            if (Get-BackupInfo) { Show-Progress 100 "Done - freed $(Format-Size $script:freed). A backup is kept until Discord starts fine." }
-            else                { Show-Progress 100 "Done - freed $(Format-Size $script:freed). You can start Discord now." }
+            if ($script:phoenixOnly) { Show-Progress 100 "Done - only Discord Phoenix is installed, there was no classic app folder to clean. You can start Discord now." }
+            elseif (Get-BackupInfo)  { Show-Progress 100 "Done - freed $(Format-Size $script:freed). A backup is kept until Discord starts fine." }
+            else                     { Show-Progress 100 "Done - freed $(Format-Size $script:freed). You can start Discord now." }
         }
         "first-run-skipped" { Show-Progress 0 "Installed, not debloated yet. Log in, then click Debloat now." }
         "install-failed" { Show-Progress 0 "Could not install Discord. Get it from discord.com/download" }
@@ -2660,11 +2691,12 @@ function Show-MainWindow {
     $pink  = [System.Drawing.Color]::FromArgb(235, 69, 158)
     $script:cGreen  = $green
     $script:cYellow = [System.Drawing.Color]::FromArgb(254, 231, 92)
+    $white = [System.Drawing.Color]::White
     $script:busy = $false
 
     $f = New-Object System.Windows.Forms.Form
     $f.Text            = "$appTitle  v$version"
-    $f.ClientSize      = New-Object System.Drawing.Size(460, 490)
+    $f.ClientSize      = New-Object System.Drawing.Size(480, 566)
     $f.StartPosition   = "CenterScreen"
     $f.FormBorderStyle = "FixedSingle"
     $f.MaximizeBox     = $false
@@ -2673,46 +2705,64 @@ function Show-MainWindow {
     $ic = Get-AppIcon
     if ($ic) { $f.Icon = $ic }
 
-    $null = New-Label $f "Discord Debloater" 20 14 ([System.Drawing.Color]::White) 18 $true
-    $null = New-Label $f "by Xaros" 22 52 $pink 9 $false
+    # ---- Header: name on the left, version and update note on the right ----
+    $hdr = New-Object System.Windows.Forms.Panel
+    $hdr.Location  = New-Object System.Drawing.Point(0, 0)
+    $hdr.Size      = New-Object System.Drawing.Size(480, 84)
+    $hdr.BackColor = [System.Drawing.Color]::FromArgb(24, 25, 28)
+    $f.Controls.Add($hdr)
+    $strip = New-Object System.Windows.Forms.Panel
+    $strip.Dock      = "Top"
+    $strip.Height    = 3
+    $strip.BackColor = $script:cBlurple
+    $hdr.Controls.Add($strip)
+    $null = New-Label $hdr "Discord Debloater" 20 15 $white 18 $true
+    $null = New-Label $hdr "by Xaros" 22 54 $pink 9 $false
+    $lblVer = New-Label $hdr "v$version" 300 22 $script:cGray 9 $true
+    $lblVer.AutoSize  = $false
+    $lblVer.Size      = New-Object System.Drawing.Size(160, 20)
+    $lblVer.TextAlign = "TopRight"
 
-    $script:btnInstall = New-Card $f 84  "Install"     ""                                      $null  "Debloats on every launch through a `"$shortcutName`" desktop shortcut"
-    $script:btnDebloat = New-Card $f 180 "Debloat now" "(run after every Discord update)" $green "One-time cleanup, nothing gets installed"
+    # Update note (right side of the header): only a note, nothing is downloaded or run
+    $script:lblUpdate = New-Label $hdr "Checking for updates..." 220 46 $script:cGray 8 $false
+    $script:lblUpdate.AutoSize  = $false
+    $script:lblUpdate.Size      = New-Object System.Drawing.Size(240, 18)
+    $script:lblUpdate.TextAlign = "TopRight"
+    $script:lblUpdate.Visible   = [bool]$updateUrl
+    $script:lblUpdate.Add_Click({ if ($script:updateLink) { try { Start-Process $script:updateLink } catch {} } })
+
+    # ---- Actions ----
+    $null = New-Label $f "ACTIONS" 22 98 $script:cGray 8 $true
+    $script:btnInstall = New-Card $f 118 "Install"     ""                                  $null  "Debloats on every launch through a `"$shortcutName`" desktop shortcut" $script:cBlurple
+    $script:btnDebloat = New-Card $f 216 "Debloat now" "(run after every Discord update)" $green "One-time cleanup, nothing gets installed" $green
 
     # Preview: shows what Debloat now would delete, without deleting anything
-    $script:btnPreview = New-Object System.Windows.Forms.Button
-    $script:btnPreview.Text      = "Preview"
-    $script:btnPreview.Location  = New-Object System.Drawing.Point(328, 48)
-    $script:btnPreview.Size      = New-Object System.Drawing.Size(80, 26)
-    $script:btnPreview.FlatStyle = "Flat"
-    $script:btnPreview.FlatAppearance.BorderColor = $script:cGray
-    $script:btnPreview.BackColor = $script:cCard
-    $script:btnPreview.ForeColor = [System.Drawing.Color]::White
-    $script:btnPreview.Font      = New-Object System.Drawing.Font("Segoe UI", 9)
-    $script:btnPreview.Cursor    = Get-SystemCursor 32649
-    $script:btnDebloat.Parent.Controls.Add($script:btnPreview)
+    $script:btnPreview = New-SmallButton $script:btnDebloat.Parent "Preview" 350 54 76 26
     $script:btnPreview.Add_Click({
         try { Show-DebloatPreview } catch { $null = Show-Message "The preview failed: $($_.Exception.Message)" 16 }
     })
 
     # Undo: puts back what the last debloat removed (only possible while its backup exists)
-    $script:btnUndo = New-Object System.Windows.Forms.Button
-    $script:btnUndo.Text      = "Undo"
-    $script:btnUndo.Location  = New-Object System.Drawing.Point(240, 48)
-    $script:btnUndo.Size      = New-Object System.Drawing.Size(80, 26)
-    $script:btnUndo.FlatStyle = "Flat"
-    $script:btnUndo.FlatAppearance.BorderColor = $script:cGray
-    $script:btnUndo.BackColor = $script:cCard
-    $script:btnUndo.ForeColor = [System.Drawing.Color]::White
-    $script:btnUndo.Font      = New-Object System.Drawing.Font("Segoe UI", 9)
-    $script:btnUndo.Cursor    = Get-SystemCursor 32649
-    $script:btnDebloat.Parent.Controls.Add($script:btnUndo)
+    $script:btnUndo = New-SmallButton $script:btnDebloat.Parent "Undo" 266 54 76 26
     $script:btnUndo.Add_Click({ Invoke-GuiAction "undo" })
+
+    # ---- Options ----
+    $null = New-Label $f "OPTIONS" 22 316 $script:cGray 8 $true
+    $optCard = New-Object System.Windows.Forms.Panel
+    $optCard.Location  = New-Object System.Drawing.Point(20, 336)
+    $optCard.Size      = New-Object System.Drawing.Size(440, 124)
+    $optCard.BackColor = $script:cCard
+    $f.Controls.Add($optCard)
+    $line = New-Object System.Windows.Forms.Panel
+    $line.Location  = New-Object System.Drawing.Point(16, 62)
+    $line.Size      = New-Object System.Drawing.Size(408, 1)
+    $line.BackColor = [System.Drawing.Color]::FromArgb(60, 62, 68)
+    $optCard.Controls.Add($line)
 
     # Optional performance fix (version.dll + config.ini by k3rnelpan1c5750), applied on every debloat
     $opt = Get-Options
-    $script:chkPerf = New-Check $f "Performance fix (recommended) by k3rnelpan1c5750" 20 274
-    $script:chkKeys = New-Check $f "Also stop keybind polling (push-to-talk stops working)" 40 298
+    $script:chkPerf = New-Check $optCard "Performance fix (recommended) by k3rnelpan1c5750" 16 12
+    $script:chkKeys = New-Check $optCard "Also stop keybind polling (push-to-talk stops working)" 38 36
     $script:chkPerf.Checked = $opt.PerfFix
     $script:chkKeys.Checked = $opt.DisableKeybinds
     $script:chkKeys.Enabled = $opt.PerfFix
@@ -2723,7 +2773,7 @@ function Show-MainWindow {
     $script:chkKeys.Add_CheckedChanged({ Save-Options $script:chkPerf.Checked $script:chkKeys.Checked })
 
     # Optional: a quiet debloat at sign-in (only while Discord is closed)
-    $script:chkAuto = New-Check $f "Also debloat in the background when I sign in" 20 322
+    $script:chkAuto = New-Check $optCard "Also debloat in the background when I sign in" 16 72
     $script:chkAuto.Checked = $opt.AutoDebloat
     $script:chkAutoBusy = $false
     $script:chkAuto.Add_CheckedChanged({
@@ -2737,7 +2787,7 @@ function Show-MainWindow {
     })
 
     # Optional: switch off Discord Clips and the crash reporter (Discord Phoenix). Applied on the next debloat.
-    $script:chkHelpers = New-Check $f "Also switch off Discord Clips and the crash reporter (Phoenix)" 20 346
+    $script:chkHelpers = New-Check $optCard "Also switch off Discord Clips and the crash reporter (Phoenix)" 16 96
     $script:chkHelpers.Checked = $opt.QuietHelpers
     $script:chkHelpers.Add_CheckedChanged({
         $o = Get-Options
@@ -2753,50 +2803,31 @@ function Show-MainWindow {
     $script:tip.SetToolTip($script:chkAuto, "When you sign in to Windows, a quiet check looks at Discord. If Discord is closed and has been updated, it is debloated in the background.`nIt never starts Discord, never installs it, shows no window and never touches the taskbar. It shows up in Task Manager > Startup apps.`nNeeds Install first.")
     $script:tip.SetToolTip($script:chkKeys, "Stops Discord's constant keyboard/mouse polling (less CPU use).`nDiscord's global keybinds, including push-to-talk, do not work while this is on.")
 
-    $status = New-Label $f "Ready." 20 378 $script:cGray 9 $false
+    # ---- Status and progress ----
+    $status = New-Label $f "Ready." 20 472 $script:cGray 9 $false
     $status.AutoSize     = $false
     $status.AutoEllipsis = $true
-    $status.Size         = New-Object System.Drawing.Size(420, 22)
+    $status.Size         = New-Object System.Drawing.Size(440, 22)
 
     $bar = New-Object System.Windows.Forms.ProgressBar
-    $bar.Location = New-Object System.Drawing.Point(20, 406)
-    $bar.Size     = New-Object System.Drawing.Size(420, 18)
+    $bar.Location = New-Object System.Drawing.Point(20, 498)
+    $bar.Size     = New-Object System.Drawing.Size(440, 14)
     $bar.Minimum  = 0
     $bar.Maximum  = 100
     $f.Controls.Add($bar)
-    $null = New-Label $f "v$version" 20 438 $script:cGray 8 $false
 
-    # Small, quiet Remove button in the corner (it is not something you press by accident)
-    $script:btnRemove = New-Object System.Windows.Forms.Button
-    $script:btnRemove.Text      = "Remove..."
-    $script:btnRemove.Location  = New-Object System.Drawing.Point(350, 432)
-    $script:btnRemove.Size      = New-Object System.Drawing.Size(90, 22)
-    $script:btnRemove.FlatStyle = "Flat"
-    $script:btnRemove.FlatAppearance.BorderColor = $script:cGray
-    $script:btnRemove.BackColor = $f.BackColor
-    $script:btnRemove.ForeColor = $script:cGray
-    $script:btnRemove.Font      = New-Object System.Drawing.Font("Segoe UI", 8)
-    $script:btnRemove.Cursor    = Get-SystemCursor 32649
-    $f.Controls.Add($script:btnRemove)
-
+    # ---- Footer: two small, quiet buttons ----
     # Copy diagnostics: version, Windows, Discord and the last log lines, for support
-    $script:btnDiag = New-Object System.Windows.Forms.Button
-    $script:btnDiag.Text      = "Copy diagnostics"
-    $script:btnDiag.Location  = New-Object System.Drawing.Point(20, 462)
-    $script:btnDiag.Size      = New-Object System.Drawing.Size(120, 22)
-    $script:btnDiag.FlatStyle = "Flat"
-    $script:btnDiag.FlatAppearance.BorderColor = $script:cGray
-    $script:btnDiag.BackColor = $f.BackColor
+    $script:btnDiag = New-SmallButton $f "Copy diagnostics" 20 524 130 26 8
     $script:btnDiag.ForeColor = $script:cGray
-    $script:btnDiag.Font      = New-Object System.Drawing.Font("Segoe UI", 8)
-    $script:btnDiag.Cursor    = Get-SystemCursor 32649
-    $f.Controls.Add($script:btnDiag)
     $script:btnDiag.Add_Click({ Copy-Diagnostics })
 
-    # Update notice (bottom-left, next to the version): only a note, nothing is downloaded or run
-    $script:lblUpdate = New-Label $f "Checking for updates..." 66 438 $script:cGray 8 $false
-    $script:lblUpdate.Visible = [bool]$updateUrl
-    $script:lblUpdate.Add_Click({ if ($script:updateLink) { try { Start-Process $script:updateLink } catch {} } })
+    # Remove is not something you press by accident: small, grey, red only when you point at it
+    $script:btnRemove = New-SmallButton $f "Remove..." 350 524 110 26 8
+    $script:btnRemove.ForeColor = $script:cGray
+    $script:btnRemove.FlatAppearance.MouseOverBackColor = [System.Drawing.Color]::FromArgb(104, 42, 47)
+    $script:btnRemove.FlatAppearance.MouseDownBackColor = [System.Drawing.Color]::FromArgb(84, 34, 38)
+
     Start-UpdateCheck
     $script:tip.SetToolTip($script:btnDiag, "Copies the version, Windows, Discord and the last log lines to the clipboard, to paste when you ask for help.`nYour Windows user name and PC name are replaced.")
     Update-UndoButton
