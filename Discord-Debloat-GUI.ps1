@@ -13,12 +13,12 @@
       Remove       Takes it all out again: shortcuts, performance fix, the settings it changed and the
                    Program Files folder. Discord itself stays.
       Copy diagnostics   Copies version, Windows and Discord info for support (your user and PC name are hidden).
-    Optional ticks:
-      Also debloat in the background when I sign in: a quiet check at sign-in that debloats a freshly
+    Settings (pick Classic or Phoenix to see the ones that belong to it):
+      Debloat in the background at sign-in: a quiet check at sign-in that debloats a freshly
         updated Discord while it is closed. It never starts or installs Discord and never touches the taskbar.
-      Also switch off Discord Clips and the crash reporter (Discord Phoenix): those two helper programs are
+      Switch off Discord Clips and the crash reporter (Phoenix): those two helper programs are
         renamed so they never start. Done again on every debloat, because a Phoenix update brings them back.
-      Performance fix: also adds version.dll + config.ini by k3rnelpan1c5750. They are downloaded once and
+      Performance fix (Classic): adds version.dll + config.ini by k3rnelpan1c5750. They are downloaded once and
         put into Discord's newest app-* folder on every debloat, so they survive updates.
 
     The desktop shortcut runs this script with -Launch: no window except a small progress bar.
@@ -116,7 +116,7 @@ $optionsFile    = Join-Path $env:APPDATA "Discord Debloater\options.json"
 # https://discord.com/). The window only shows a note when it is newer than this script. Nothing is downloaded or run.
 $updateUrl      = "https://raw.githubusercontent.com/Cusive/diICON/refs/heads/main/version.txt"
 $appTitle       = "Discord Debloater by Xaros"
-$version        = "1.6.1"   # shown in the window, the banner and the log (bump it on every release)
+$version        = "1.6.3"   # shown in the window, the banner and the log (bump it on every release)
 $quietSeconds   = 20      # no file changes in the Discord folder for this long = idle
 $maxWaitSeconds = 300     # give up waiting for an update after this long
 $totalSteps     = 6
@@ -132,6 +132,8 @@ $script:cornerWindow = $false  # show the small progress window in the bottom-ri
 $script:mainForm     = $null   # the GUI main window (GUI version only)
 $script:perfApplied   = $false  # the performance fix was put into Discord's folder during this run
 $script:perfAppPath   = $null
+$script:syncBoxes     = $false  # the ticks are being set by the script, so their click code must not run
+$script:closedDiscord = $false  # this run closed Discord, so it has to open it again
 $script:updateLink    = $null
 $script:updateTask    = $null   # the running update check (background download of version.txt)
 $script:updateDone    = $false  # its answer has been read
@@ -577,22 +579,44 @@ function Get-QuietLeft {
     [int][Math]::Max(0, [Math]::Ceiling($quietSeconds - ((Get-Date) - $script:lastWrite).TotalSeconds))
 }
 
+# $true for the title of Discord's update window ("Discord Updater"). Normal windows end in "- Discord", so a
+# server or channel called "updates" is not mistaken for it.
+function Test-UpdaterTitle([string]$title) {
+    ($title -match 'updat') -and ($title -notmatch '-\s*Discord\s*$')
+}
+
+# The newest file change in Discord's folder. The "phoenix" folder is left out: Discord Phoenix keeps its own data
+# there (accounts, clips, store) and writes to it all the time while it is open, which is not an update.
+# Dates in the future (a wrong clock, odd installer dates) are ignored, they would look like "just now" forever.
+function Get-NewestDiscordWrite {
+    $limit = (Get-Date).AddMinutes(1)
+    $files = @(Get-ChildItem -Path $discordRoot -File -Force -ErrorAction SilentlyContinue)
+    foreach ($d in @(Get-ChildItem -Path $discordRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "phoenix" })) {
+        $files += @(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
+    }
+    $files | Where-Object { $_.LastWriteTime -le $limit } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+
 # Returns a short reason if Discord looks like it is updating, otherwise $null.
 # Discord's own "Downloading update" splash is NOT Update.exe, so three signals are used.
+$script:lastBusyFile = ""
 function Get-DiscordBusyReason {
     $script:lastWrite = $null
     if (Get-DiscordUpdater) { return "updater process running" }
 
     $win = Get-Process -Name "Discord" -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowTitle -match 'updat' }
+        Where-Object { Test-UpdaterTitle $_.MainWindowTitle }
     if ($win) { return "updater window open" }
 
-    $newest = (Get-ChildItem -Path $discordRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Measure-Object -Property LastWriteTime -Maximum).Maximum
+    $newest = Get-NewestDiscordWrite
     if ($newest) {
-        $age = ((Get-Date) - $newest).TotalSeconds
+        $age = ((Get-Date) - $newest.LastWriteTime).TotalSeconds
         if ($age -lt $quietSeconds) {
-            $script:lastWrite = $newest
+            $script:lastWrite = $newest.LastWriteTime
+            if ($newest.FullName -ne $script:lastBusyFile) {
+                $script:lastBusyFile = $newest.FullName
+                Write-Host "busy: last written file is $($newest.FullName)"
+            }
             return "files are still being written"
         }
     }
@@ -1464,6 +1488,19 @@ function Clear-Backup {
     if (Test-Path -LiteralPath $undoDir) { Remove-Item -LiteralPath $undoDir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# A backup is normally deleted by the shortcut run, a minute after Discord started fine. Someone who only uses Debloat
+# now never gets there, so a backup also goes when it is 3 days old, or when its app folder is gone (Discord updated).
+# (The hour is there so a debloat that is just starting in another window is never disturbed.)
+function Clear-StaleBackup {
+    $meta = Join-Path $undoDir "app.txt"
+    if (-not (Test-Path -LiteralPath $meta)) { return }
+    $age = ((Get-Date) - (Get-Item -LiteralPath $meta).LastWriteTime).TotalHours
+    if (($age -gt 72) -or (($age -gt 1) -and -not (Get-BackupInfo))) {
+        Clear-Backup
+        Write-Host "undo: an old backup was deleted"
+    }
+}
+
 # Starts the backup for one app folder. A backup of an older app folder is dropped.
 function Start-Backup([string]$appName) {
     $meta = Join-Path $undoDir "app.txt"
@@ -1729,8 +1766,8 @@ function Restore-DiscordSettings {
         Write-Info "No saved original settings.json, settings left as they are"
         return
     }
-    $orig = Get-Content -LiteralPath $backup -Raw | ConvertFrom-Json
-    $cur  = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    $orig = Get-Content -LiteralPath $backup -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cur  = Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
     if (-not $orig -or -not $cur) { Write-Info "settings.json is empty, nothing to restore"; return }
     foreach ($k in (Get-DebloatSettings).Keys) {
         if ($orig.PSObject.Properties.Name -contains $k) {
@@ -1918,7 +1955,9 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
 
     # Discord has to be closed to clean it, so ask first when it is open
     $restart = $false
+    $script:closedDiscord = $false
     if (Get-Process -Name "Discord" -ErrorAction SilentlyContinue) {
+        if ($Background) { throw "Discord was opened in the meantime, so nothing is touched" }
         if (-not $NoAsk) {
             $answer = Show-Message "Discord is already running.`n`nRestart it now to debloat it?`n(Discord closes and reopens, so you will leave any voice call.)" (4 + 32 + 256)
             if ($answer -ne 6) { $script:status = "skipped"; return }
@@ -1998,6 +2037,7 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
         if (-not $restart) { throw "Discord was opened while waiting. Close it and try again." }
         Write-Info "Closing Discord..."
         $running | Stop-Process -Force -ErrorAction SilentlyContinue
+        $script:closedDiscord = $true
         Start-SleepUi 2
         if (Get-DiscordUpdater) { throw "Updater started again. Try again later." }
     }
@@ -2076,7 +2116,7 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
                 Copy-Item -LiteralPath $settingsFile -Destination $settingsBackup -Force
                 Write-Info "Original settings.json saved (Remove puts it back)"
             }
-            $json = Get-Content $settingsFile -Raw | ConvertFrom-Json
+            $json = Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
             if (-not $json) { $json = [PSCustomObject]@{} }
             $toSet = Get-DebloatSettings
             foreach ($k in $toSet.Keys) { $json | Add-Member -NotePropertyName $k -NotePropertyValue $toSet[$k] -Force }
@@ -2105,13 +2145,14 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
 function Test-DiscordLoggedIn {
     $titles = @(Get-Process -Name "Discord" -ErrorAction SilentlyContinue | ForEach-Object { $_.MainWindowTitle } | Where-Object { $_ })
     if ($titles.Count -eq 0) { return $true }
-    [bool]($titles | Where-Object { ($_.Trim() -notmatch '^(-\s*)?Discord$') -and ($_ -notmatch 'updat') })
+    [bool]($titles | Where-Object { ($_.Trim() -notmatch '^(-\s*)?Discord$') -and -not (Test-UpdaterTitle $_) })
 }
 
 # The quiet run at sign-in (see Set-AutoDebloat). Only acts when it is switched on, Discord is installed and closed,
 # and a debloat would actually delete something. Never asks, never shows a window, never starts Discord.
 function Invoke-Background {
     if (-not (Get-Options).AutoDebloat) { Write-Host "background: switched off"; return }
+    Clear-StaleBackup
     if (-not (Test-Path $target) -or -not (Test-DiscordInstalled)) { Write-Host "background: the debloater or Discord is not installed"; return }
     try { [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = "BelowNormal" } catch {}
     Start-Sleep -Seconds 30   # let Windows finish signing in first
@@ -2120,7 +2161,7 @@ function Invoke-Background {
     if (-not $plan -or -not $plan.Work) { Write-Host "background: Discord is already clean"; return }
     if ((Get-PausedApp) -eq $plan.App) { Write-Host "background: debloating is paused for $($plan.App) (undone)"; return }
     # a debloat started from the shortcut is doing this already
-    $other = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { $_.CommandLine -like "*-Launch*" })
+    $other = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { ($_.CommandLine -like "*-Launch*") -and $_.CreationDate -and (((Get-Date) - $_.CreationDate).TotalMinutes -lt 10) })
     if ($other.Count -gt 0) { Write-Host "background: a debloat from the shortcut is already running"; return }
     Write-Host "background: debloating $($plan.App) (about $(Format-Size $plan.Bytes))"
     try { Invoke-Debloat -NoAsk } catch { $script:status = "stopped"; Write-Warn "background: stopped, $($_.Exception.Message)" }
@@ -2201,8 +2242,9 @@ function Invoke-FirstRun {
 
 # Desktop shortcut run: debloat, then open Discord. It never gets in the way: if anything stops, Discord just opens.
 function Invoke-Launch {
+    Clear-StaleBackup
     Start-UpdateCheck   # in the background; the answer shows in the small window and is announced at the very end
-    try { Invoke-Debloat } catch { Write-Warn "Stopped: $($_.Exception.Message)"; $script:status = "stopped" }
+    try { Invoke-Debloat } catch { $script:err = $_.Exception.Message; $script:status = "stopped"; Write-Warn "Stopped: $($script:err)" }
     switch ($script:status) {
         "installed" {
             for ($i = 0; $i -lt 30 -and -not (Get-Process -Name "Discord" -ErrorAction SilentlyContinue); $i++) {
@@ -2562,6 +2604,32 @@ function Show-DebloatPreview {
     Show-TextWindow "Preview - what Debloat now would delete" ($l -join "`r`n")
 }
 
+# The sign-in box was clicked, or Install has just finished. The check runs the installed copy, so before Install a
+# tick is only a wish: it stays ticked and is switched on by Install. Closing the window without Install changes nothing.
+# Returns $true when the check is on now.
+function Update-SignInCheck {
+    if (-not $script:chkAuto.Checked) { Set-AutoDebloat $false; return $false }
+    if (-not (Test-Path $target)) { Show-Progress 0 "Sign-in cleanup turns on when you click Install."; return $false }
+    Set-AutoDebloat $true
+    $entry = Get-ItemProperty -Path $autoRunKey -Name $autoRunName -ErrorAction SilentlyContinue
+    if ($entry -and (Test-Path -LiteralPath $autoJs) -and (Get-Options).AutoDebloat) { return $true }
+    $script:syncBoxes = $true                     # it did not work: do not leave a tick that is not true
+    try { $script:chkAuto.Checked = $false } finally { $script:syncBoxes = $false }
+    return $false
+}
+
+# After Remove the saved options are gone, so the boxes have to show that too
+function Sync-OptionBoxes {
+    $o = Get-Options
+    $script:syncBoxes = $true
+    try {
+        $script:chkPerf.Checked    = $o.PerfFix
+        $script:chkKeys.Checked    = $o.DisableKeybinds
+        $script:chkAuto.Checked    = $o.AutoDebloat
+        $script:chkHelpers.Checked = $o.QuietHelpers
+    } finally { $script:syncBoxes = $false }
+}
+
 function Invoke-GuiInstall {
     Show-Progress -1 "Installing..."
     switch (Invoke-InstallAction) {
@@ -2573,8 +2641,10 @@ function Invoke-GuiInstall {
                 "failed" { "Installed, but the taskbar kept Discord's own icon. See the log." }
                 default  { "Installed. Open Discord from the desktop shortcut or taskbar pin." }
             }
+            $signIn = ""
+            if ($script:chkAuto.Checked -and (Update-SignInCheck | Select-Object -Last 1)) { $signIn = "`n`nSign-in cleanup is on." }
             Show-Progress 100 $m
-            $null = Show-Message "Install finished.`n`n$m" 64
+            $null = Show-Message "Install finished.`n`n$m$signIn" 64
         }
         "elevated" { Show-Progress 0 "Waiting for the administrator window..." }
         "denied"   {
@@ -2616,7 +2686,7 @@ function Copy-Diagnostics {
 function Update-UndoButton {
     $info = Get-BackupInfo
     $script:btnUndo.Enabled = [bool]$info
-    $tipText = "Puts back the languages and modules the last debloat removed. Nothing to undo right now: the backup is deleted once Discord has started fine, or when Discord updates."
+    $tipText = "Puts back the languages and modules the last debloat removed. Nothing to undo right now: the backup is deleted once Discord has started fine through the shortcut, after 3 days, or when Discord updates."
     if ($info) { $tipText = "Puts back the languages and modules the last debloat removed ($($info.App), $(Format-Size $info.Bytes)).`nDebloating then stays paused for that Discord version until you click Debloat now." }
     $script:tip.SetToolTip($script:btnUndo, $tipText)
 }
@@ -2626,6 +2696,7 @@ function Invoke-GuiRemove {
     if ($answer -ne 6) { Show-Progress 0 "Cancelled, nothing was removed."; return }
     Show-Progress -1 "Removing..."
     $result = Invoke-RemoveAction | Select-Object -Last 1   # last value only, in case anything else wrote output
+    Sync-OptionBoxes
     switch ($result) {
         "ok"      { Show-Progress 100 "Removed. Discord itself was not touched." }
         "partial" {
@@ -2641,11 +2712,14 @@ function Invoke-GuiDebloat {
         Invoke-Debloat -Explicit
         if ($script:status -eq "installed") { Invoke-FirstRun }
     } catch { $script:status = "stopped"; $script:err = $_.Exception.Message }
+    # Discord was open and we closed it, so it is opened again (after a first run Invoke-FirstRun has done that)
+    $reopened = $false
+    if ($script:closedDiscord -and (@("done", "stopped") -contains $script:status) -and -not (Test-DiscordOpen)) { Start-Discord; $reopened = $true }
     switch ($script:status) {
         "done"              {
-            if ($script:phoenixOnly) { Show-Progress 100 "Done - only Discord Phoenix is installed, there was no classic app folder to clean. You can start Discord now." }
-            elseif (Get-BackupInfo)  { Show-Progress 100 "Done - freed $(Format-Size $script:freed). A backup is kept until Discord starts fine." }
-            else                     { Show-Progress 100 "Done - freed $(Format-Size $script:freed). You can start Discord now." }
+            $end = if ($reopened -or (Test-DiscordOpen)) { "Discord is opening again." } else { "You can start Discord now." }
+            if ($script:phoenixOnly) { Show-Progress 100 "Done. Phoenix only, so no classic files to clean. $end" }
+            else                     { Show-Progress 100 "Done - $(Format-Size $script:freed) removed. $end" }
         }
         "first-run-skipped" { Show-Progress 0 "Installed, not debloated yet. Log in, then click Debloat now." }
         "install-failed" { Show-Progress 0 "Could not install Discord. Get it from discord.com/download" }
@@ -2949,12 +3023,12 @@ function Show-MainWindow {
     $script:chkKeys.Enabled = $opt.PerfFix
     $script:chkPerf.Add_CheckedChanged({
         $script:chkKeys.Enabled = $script:chkPerf.Checked
-        Save-Options $script:chkPerf.Checked $script:chkKeys.Checked
+        if (-not $script:syncBoxes) { Save-Options $script:chkPerf.Checked $script:chkKeys.Checked }
         $script:tg["keys"] = $(if ($script:chkPerf.Checked) { 24.0 } else { 0.0 })
         $script:tg["gh"]   = Get-GroupHeight
         Start-Animation
     })
-    $script:chkKeys.Add_CheckedChanged({ Save-Options $script:chkPerf.Checked $script:chkKeys.Checked })
+    $script:chkKeys.Add_CheckedChanged({ if ($script:syncBoxes) { return }; Save-Options $script:chkPerf.Checked $script:chkKeys.Checked })
 
     # Phoenix: switch off its two helper programs. Applied on the next debloat.
     $script:grpPhoenix = New-Object System.Windows.Forms.Panel
@@ -2965,6 +3039,7 @@ function Show-MainWindow {
     $script:chkHelpers = New-Check $script:grpPhoenix "Switch off Discord Clips and the crash reporter" 0 2
     $script:chkHelpers.Checked = $opt.QuietHelpers
     $script:chkHelpers.Add_CheckedChanged({
+        if ($script:syncBoxes) { return }
         $o = Get-Options
         Save-Options $o.PerfFix $o.DisableKeybinds $o.AutoDebloat $script:chkHelpers.Checked
     })
@@ -2980,15 +3055,9 @@ function Show-MainWindow {
     $script:optCard.Controls.Add($script:optLine)
     $script:chkAuto = New-Check $script:optCard "Debloat in the background at sign-in" 16 128
     $script:chkAuto.Checked = $opt.AutoDebloat
-    $script:chkAutoBusy = $false
     $script:chkAuto.Add_CheckedChanged({
-        if ($script:chkAutoBusy) { return }
-        if ($script:chkAuto.Checked -and -not (Test-Path $target)) {
-            $null = Show-Message "Click Install first: the background check runs the installed copy." 48
-            $script:chkAutoBusy = $true; $script:chkAuto.Checked = $false; $script:chkAutoBusy = $false
-            return
-        }
-        Set-AutoDebloat $script:chkAuto.Checked
+        if ($script:syncBoxes) { return }
+        $null = Update-SignInCheck
     })
 
     # Hover text: what each setting does and what to watch out for
@@ -2997,7 +3066,7 @@ function Show-MainWindow {
     $script:tip.SetToolTip($script:chkPerf, "Adds version.dll + config.ini (by k3rnelpan1c5750) to Discord's newest app-* folder, and again after every Discord update.`nTrims Discord's memory, keeps its priority at Normal and stops it boosting its own threads.`nApplied the next time you debloat. On very weak PCs it can cause audio glitches: untick it if that happens.`nWorks with the classic client only.")
     $script:tip.SetToolTip($script:chkHelpers, "Discord Phoenix starts two small helper programs: Discord Clips (the Clips feature, about 10 MB of memory) and the crash reporter.`nThis renames them so they never start. Clips then does not work and crash reports are not sent.`nA Phoenix update brings them back, so it is repeated on every debloat. Unticking gives them back on the next debloat.`nClick Debloat now to apply the change right away.")
     $script:tip.SetToolTip($script:btnPreview, "Shows what Debloat now would delete and how much space it frees.`nNothing is deleted.")
-    $script:tip.SetToolTip($script:chkAuto, "When you sign in to Windows, a quiet check looks at Discord. If Discord is closed and has been updated, it is debloated in the background.`nIt never starts Discord, never installs it, shows no window and never touches the taskbar. It shows up in Task Manager > Startup apps.`nNeeds Install first.")
+    $script:tip.SetToolTip($script:chkAuto, "When you sign in to Windows, a quiet check looks at Discord. If Discord is closed and has been updated, it is debloated in the background.`nIt never starts Discord, never installs it, shows no window and never touches the taskbar. It shows up in Task Manager > Startup apps.`nIt runs the installed copy, so if you tick it before Install, it switches on when you click Install.")
     $script:tip.SetToolTip($script:chkKeys, "Stops Discord's constant keyboard/mouse polling (less CPU use).`nDiscord's global keybinds, including push-to-talk, do not work while this is on.")
     $script:tip.SetToolTip($script:seg, "Pick the Discord you use: its own settings are shown below.`nThis only chooses which settings you see. Which client Discord opens is set in Discord's own settings.`nSettings of the other client keep their value.")
 
@@ -3030,6 +3099,7 @@ function Show-MainWindow {
 
     Start-UpdateCheck
     $script:tip.SetToolTip($script:btnDiag, "Copies the version, Windows, Discord and the last log lines to the clipboard, to paste when you ask for help.`nYour Windows user name and PC name are replaced.")
+    Clear-StaleBackup
     Update-UndoButton
     $script:tip.SetToolTip($script:btnRemove, "Takes the debloater out again: shortcuts, performance fix, the settings it changed and the Program Files folder.`nDiscord itself stays.")
 
