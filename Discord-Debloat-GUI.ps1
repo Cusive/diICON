@@ -87,14 +87,11 @@ $keepModules    = @(
     "discord_utils",
     "discord_voice"
 )
-# Installers, tried in order. 64-bit first: it is the current build.
-# The 32-bit one is last on purpose, it is an old version (1.0.9059) that crashed on start.
-$discordDownloads = @(
-    "https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64",
-    "https://discord.com/api/download?platform=win",
-    "https://discordapp.com/api/download?platform=win",
-    "https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x86"
-)
+# Discord's own link for the newest 64-bit installer (always the current version), tried twice.
+# Do not add discord.com/api/download?platform=win or arch=x86 as a spare: those give an old 32-bit version (1.0.9059)
+# that crashes on start. No Discord and a clear message is better than that one.
+$discordDownloadUrl = "https://discord.com/api/downloads/distributions/app/installers/latest?channel=stable&platform=win&arch=x64"
+$discordDownloads   = @($discordDownloadUrl, $discordDownloadUrl)
 $iconUrl        = "https://raw.githubusercontent.com/Cusive/diICON/refs/heads/main/app.ico"
 $shortcutName   = "Discord"
 $lockShortcut   = $true   # make our desktop shortcut read-only, so Discord's updater cannot replace it with its own
@@ -116,7 +113,7 @@ $optionsFile    = Join-Path $env:APPDATA "Discord Debloater\options.json"
 # https://discord.com/). The window only shows a note when it is newer than this script. Nothing is downloaded or run.
 $updateUrl      = "https://raw.githubusercontent.com/Cusive/diICON/refs/heads/main/version.txt"
 $appTitle       = "Discord Debloater by Xaros"
-$version        = "1.6.3"   # shown in the window, the banner and the log (bump it on every release)
+$version        = "1.6.6"   # shown in the window, the banner and the log (bump it on every release)
 $quietSeconds   = 20      # no file changes in the Discord folder for this long = idle
 $maxWaitSeconds = 300     # give up waiting for an update after this long
 $totalSteps     = 6
@@ -133,6 +130,7 @@ $script:mainForm     = $null   # the GUI main window (GUI version only)
 $script:perfApplied   = $false  # the performance fix was put into Discord's folder during this run
 $script:perfAppPath   = $null
 $script:syncBoxes     = $false  # the ticks are being set by the script, so their click code must not run
+$script:downloadedFrom = ""     # where the last download really came from
 $script:closedDiscord = $false  # this run closed Discord, so it has to open it again
 $script:updateLink    = $null
 $script:updateTask    = $null   # the running update check (background download of version.txt)
@@ -452,11 +450,16 @@ function Show-Progress([double]$pct, [string]$text) {
     }
 }
 
+# Seconds since this script started, from a timer that does not care about the Windows clock. Every wait uses this:
+# with Get-Date a wait became hours long when the clock was changed (or synced) in the middle of it.
+$script:uptime = [Diagnostics.Stopwatch]::StartNew()
+function Get-Elapsed { $script:uptime.Elapsed.TotalSeconds }
+
 # Like Start-Sleep, but keeps the progress window alive (animated bar, no "not responding")
 function Start-SleepUi([double]$seconds) {
     if ($script:ui) {
-        $end = (Get-Date).AddSeconds($seconds)
-        while ((Get-Date) -lt $end) {
+        $end = (Get-Elapsed) + $seconds
+        while ((Get-Elapsed) -lt $end) {
             if ($Launch -and $script:updateTask -and -not $script:updateDone) { Complete-UpdateCheck }
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 50
@@ -485,7 +488,8 @@ function Save-WithProgress($url, $outFile, [scriptblock]$onProgress) {
     $req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     $req.AllowAutoRedirect = $true
     $resp = $req.GetResponse()
-    Write-Host "       -> $($resp.ResponseUri.AbsoluteUri)" -ForegroundColor DarkGray
+    $script:downloadedFrom = $resp.ResponseUri.AbsoluteUri
+    Write-Host "       -> $($script:downloadedFrom)" -ForegroundColor DarkGray
     $total = $resp.ContentLength        # -1 when the server doesn't say
     $in  = $resp.GetResponseStream()
     $out = [System.IO.File]::Create($outFile)
@@ -573,10 +577,12 @@ function Get-DiscordUpdater {
         Where-Object { $_.Path -and ($_.Path -ieq $updaterExe) }
 }
 
-# Seconds left until Discord's files count as "quiet", worked out from the clock (so a countdown never skips)
+# Seconds left until Discord's files count as "quiet" (never more than $quietSeconds, whatever the Windows clock does)
+$script:quietUntil = 0.0   # on the Get-Elapsed timer
+$script:quietKey   = ""    # the last written file and its date
 function Get-QuietLeft {
     if (-not $script:lastWrite) { return 0 }
-    [int][Math]::Max(0, [Math]::Ceiling($quietSeconds - ((Get-Date) - $script:lastWrite).TotalSeconds))
+    [int][Math]::Max(0, [Math]::Ceiling($script:quietUntil - (Get-Elapsed)))
 }
 
 # $true for the title of Discord's update window ("Discord Updater"). Normal windows end in "- Discord", so a
@@ -589,12 +595,27 @@ function Test-UpdaterTitle([string]$title) {
 # there (accounts, clips, store) and writes to it all the time while it is open, which is not an update.
 # Dates in the future (a wrong clock, odd installer dates) are ignored, they would look like "just now" forever.
 function Get-NewestDiscordWrite {
-    $limit = (Get-Date).AddMinutes(1)
+    $limit = (Get-Date).AddSeconds(5)
     $files = @(Get-ChildItem -Path $discordRoot -File -Force -ErrorAction SilentlyContinue)
     foreach ($d in @(Get-ChildItem -Path $discordRoot -Directory -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne "phoenix" })) {
         $files += @(Get-ChildItem -LiteralPath $d.FullName -Recurse -File -Force -ErrorAction SilentlyContinue)
     }
     $files | Where-Object { $_.LastWriteTime -le $limit } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+}
+
+# While Discord is open it downloads new parts (on a new PC: Phoenix, over 100 MB) into download-*\incoming\.tmp...
+# After the last byte it checks and unpacks the file, and nothing is written for a while. That pause is longer than
+# $quietSeconds, so closing Discord there would throw the download away. A file left over from an interrupted download
+# stays there, so only files from the last 3 minutes count, and only while Discord is running.
+function Test-DiscordDownloading {
+    if (-not (Get-Process -Name "Discord" -ErrorAction SilentlyContinue)) { return $false }
+    $since = (Get-Date).AddMinutes(-3)
+    foreach ($d in @(Get-ChildItem -Path $discordRoot -Directory -Filter "download-*" -ErrorAction SilentlyContinue)) {
+        $new = Get-ChildItem -LiteralPath (Join-Path $d.FullName "incoming") -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { ($_.LastWriteTime -gt $since) -and ($_.LastWriteTime -le (Get-Date).AddMinutes(1)) } | Select-Object -First 1
+        if ($new) { return $true }
+    }
+    return $false
 }
 
 # Returns a short reason if Discord looks like it is updating, otherwise $null.
@@ -608,17 +629,28 @@ function Get-DiscordBusyReason {
         Where-Object { Test-UpdaterTitle $_.MainWindowTitle }
     if ($win) { return "updater window open" }
 
+    if (Test-DiscordDownloading) { return "Discord is still downloading" }
+
+    # The file dates are only compared with the clock once, when a newer file turns up. From then on the timer counts,
+    # so changing the Windows clock can not make this longer or shorter.
     $newest = Get-NewestDiscordWrite
     if ($newest) {
-        $age = ((Get-Date) - $newest.LastWriteTime).TotalSeconds
-        if ($age -lt $quietSeconds) {
-            $script:lastWrite = $newest.LastWriteTime
-            if ($newest.FullName -ne $script:lastBusyFile) {
-                $script:lastBusyFile = $newest.FullName
-                Write-Host "busy: last written file is $($newest.FullName)"
+        $key = "$($newest.FullName)|$($newest.LastWriteTimeUtc.Ticks)"
+        if ($key -ne $script:quietKey) {
+            $script:quietKey = $key
+            $age = [Math]::Max(0.0, ((Get-Date) - $newest.LastWriteTime).TotalSeconds)
+            if ($age -lt $quietSeconds) {
+                $script:quietUntil = [Math]::Max($script:quietUntil, (Get-Elapsed) + $quietSeconds - $age)
+                if ($newest.FullName -ne $script:lastBusyFile) {
+                    $script:lastBusyFile = $newest.FullName
+                    Write-Host "busy: last written file is $($newest.FullName)"
+                }
             }
-            return "files are still being written"
         }
+    }
+    if ((Get-Elapsed) -lt $script:quietUntil) {
+        $script:lastWrite = Get-Date
+        return "files are still being written"
     }
     return $null
 }
@@ -1018,7 +1050,7 @@ function Set-ExplorerPending {
 function Test-RecentExplorerRestart {
     try {
         $t = (Get-Item -LiteralPath $script:explorerStamp -ErrorAction Stop).LastWriteTime
-        return (((Get-Date) - $t).TotalMinutes -lt 10)
+        return ([Math]::Abs(((Get-Date) - $t).TotalMinutes) -lt 10)
     } catch { return $false }
 }
 
@@ -1147,6 +1179,7 @@ function Install-Discord {
                     if ($total -gt 0) { Show-Progress (($done * 100.0) / $total) $text } else { Show-Progress -1 $text }
                 }
                 if (-not $script:useUi) { Write-Host "" }   # finish the console bar line
+                if ($script:downloadedFrom -match '/x86/') { throw "Discord's link gave the old 32-bit version, which is not used." }
 
                 if (-not (Test-Path $setup) -or (Get-Item $setup).Length -lt 1MB) {
                     throw "Downloaded file looks wrong (too small)."
@@ -1163,16 +1196,16 @@ function Install-Discord {
                 Write-Warn "That link failed: $($_.Exception.Message)"
             }
         }
-        if (-not $downloaded) { throw "None of the Discord download links worked." }
+        if (-not $downloaded) { throw "Discord could not be downloaded." }
 
         Write-Info "Running the Discord installer..."
         Start-Process -FilePath $setup
 
-        $deadline = (Get-Date).AddSeconds(600)
+        $deadline = (Get-Elapsed) + 600
         $i = 0
         while ($true) {
             if (($i % 10) -eq 0 -and (Test-DiscordInstallFinished)) { break }
-            if ((Get-Date) -gt $deadline) { break }
+            if ((Get-Elapsed) -gt $deadline) { break }
             Show-Progress -1 "Installing Discord, please wait..."
             Start-Sleep -Milliseconds 200
             $i++
@@ -1246,10 +1279,10 @@ function Invoke-InstallAction {
             return "denied"
         }
         if ($p) {
-            $t0 = Get-Date
+            $t0 = Get-Elapsed
             try {
                 while (-not $p.HasExited) {
-                    if ((Test-Path $done) -or (((Get-Date) - $t0).TotalSeconds -gt 180)) { break }
+                    if ((Test-Path $done) -or ((Get-Elapsed) - $t0 -gt 180)) { break }
                     Start-SleepUi 0.3
                 }
             } catch { Start-SleepUi 10 }
@@ -1494,7 +1527,7 @@ function Clear-Backup {
 function Clear-StaleBackup {
     $meta = Join-Path $undoDir "app.txt"
     if (-not (Test-Path -LiteralPath $meta)) { return }
-    $age = ((Get-Date) - (Get-Item -LiteralPath $meta).LastWriteTime).TotalHours
+    $age = [Math]::Abs(((Get-Date) - (Get-Item -LiteralPath $meta).LastWriteTime).TotalHours)
     if (($age -gt 72) -or (($age -gt 1) -and -not (Get-BackupInfo))) {
         Clear-Backup
         Write-Host "undo: an old backup was deleted"
@@ -1892,21 +1925,22 @@ function Watch-PerfFixStart {
     $hasBackup = [bool](Get-BackupInfo)
     if (-not $hasFix -and -not $hasBackup) { return }
 
-    $t0 = Get-Date
+    $t0 = Get-Elapsed
+    $since = Get-Date   # only for the Windows event log
     $seen = $false
     $problem = $null
     $tick = 0
-    while (((Get-Date) - $t0).TotalSeconds -lt 60) {
+    while ((Get-Elapsed) - $t0 -lt 60) {
         Start-SleepUi 1
         $tick++
         if (Get-Process -Name "Discord" -ErrorAction SilentlyContinue) { $seen = $true }
         if (($tick % 3) -eq 0) {
             # a crash: Windows logs an "Application Error" for Discord.exe (searched every 3 seconds, it is the slow part)
-            $crash = Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $t0 } -MaxEvents 20 -ErrorAction SilentlyContinue |
+            $crash = Get-WinEvent -FilterHashtable @{ LogName = "Application"; Id = 1000; StartTime = $since } -MaxEvents 20 -ErrorAction SilentlyContinue |
                 Where-Object { $_.Properties.Count -gt 0 -and [string]$_.Properties[0].Value -like "Discord*" } | Select-Object -First 1
             if ($crash) { $problem = "Discord crashed"; break }
         }
-        if (-not $seen -and ((Get-Date) - $t0).TotalSeconds -ge 30 -and -not (Get-DiscordUpdater)) { $problem = "Discord did not start"; break }
+        if (-not $seen -and (Get-Elapsed) - $t0 -ge 30 -and -not (Get-DiscordUpdater)) { $problem = "Discord did not start"; break }
     }
 
     if (-not $problem) {
@@ -1942,9 +1976,15 @@ function Watch-PerfFixStart {
     $null = Show-Message $text 48
 }
 
-# Sets $script:status to: done, installed, install-failed or skipped. Throws when it has to stop.
+# Sets $script:status to: done, installed, install-failed, no-discord (not installed, and the answer was no) or skipped. Throws when it has to stop.
 # -NoAsk: close Discord without asking (used right after the first login, see Invoke-FirstRun)
-function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
+# Discord is never downloaded without asking. $true = yes, install it.
+function Confirm-DiscordInstall {
+    (Show-Message "Discord isn't installed on this PC.`n`nDownload and install it now? You get the newest version, straight from Discord." (4 + 32)) -eq 6
+}
+
+# -AskedInstall: the user has already said yes to installing Discord
+function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit, [switch]$AskedInstall) {
     $script:status = $null
 
     # A pinned Discord icon opens Discord directly. Point it at this debloater first thing, so one run is
@@ -1974,8 +2014,9 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
         if ((@(Get-PhoenixFolders).Count -gt 0) -or (Test-Path (Join-Path $discordRoot "phoenix"))) {
             throw "Some Discord Phoenix files were found, but Discord itself looks incomplete. Nothing was wiped. Reinstall Discord from discord.com/download, open it once, then try again."
         }
+        if (-not $AskedInstall -and -not (Confirm-DiscordInstall)) { $script:status = "no-discord"; return }
         $stamp = Join-Path $env:TEMP "Discord-Debloater-reinstall.stamp"
-        if ((Test-Path $stamp) -and (((Get-Date) - (Get-Item $stamp).LastWriteTime).TotalMinutes -lt 15)) {
+        if ((Test-Path $stamp) -and ([Math]::Abs(((Get-Date) - (Get-Item $stamp).LastWriteTime).TotalMinutes) -lt 15)) {
             throw "Discord was reinstalled a few minutes ago and is still not detected, so it is not wiped again. Install it from discord.com/download, open it once, then try again."
         }
         Set-Content -LiteralPath $stamp -Value (Get-Date).ToString()
@@ -1983,10 +2024,10 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
         if (Install-Discord) {
             Remove-Item -LiteralPath $stamp -Force -ErrorAction SilentlyContinue
             Write-Ok "Discord installed"
+            # let Discord's installer finish creating its own shortcuts before ours is put in their place
+            for ($i = 0; $i -lt 60 -and (Get-Process -Name "DiscordSetup" -ErrorAction SilentlyContinue); $i++) { Start-SleepUi 1 }
+            Start-SleepUi 3
             if (Test-Path $target) {
-                # let Discord's installer finish creating its own shortcuts before ours is put back
-                for ($i = 0; $i -lt 60 -and (Get-Process -Name "DiscordSetup" -ErrorAction SilentlyContinue); $i++) { Start-SleepUi 1 }
-                Start-SleepUi 3
                 Remove-OriginalDiscordShortcuts
                 if (-not (Test-Path (Get-OurShortcutPath))) { New-OurShortcut }
             }
@@ -2001,12 +2042,12 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
 
     # ---- 1) Wait until Discord is not updating ----
     Write-Step 1 "Checking that Discord is not updating"
-    $deadline   = (Get-Date).AddSeconds($maxWaitSeconds)
+    $deadline   = (Get-Elapsed) + $maxWaitSeconds
     $lastReason = ""
     while ($true) {
         $reason = Get-DiscordBusyReason
         if (-not $reason) { break }
-        if ((Get-Date) -gt $deadline) {
+        if ((Get-Elapsed) -gt $deadline) {
             throw "Discord still looks busy after $([int]($maxWaitSeconds / 60)) minutes ($reason). Try again later."
         }
         if ($reason -ne $lastReason) {
@@ -2014,8 +2055,8 @@ function Invoke-Debloat([switch]$NoAsk, [switch]$Explicit) {
             $lastReason = $reason
         }
         # Scan again in 2 seconds; until then the countdown ticks from the clock
-        $next = (Get-Date).AddSeconds(2)
-        while ((Get-Date) -lt $next) {
+        $next = (Get-Elapsed) + 2
+        while ((Get-Elapsed) -lt $next) {
             $left = Get-QuietLeft
             if ($script:lastWrite -and ($left -le 0)) { break }
             if ($script:useUi) {
@@ -2161,7 +2202,7 @@ function Invoke-Background {
     if (-not $plan -or -not $plan.Work) { Write-Host "background: Discord is already clean"; return }
     if ((Get-PausedApp) -eq $plan.App) { Write-Host "background: debloating is paused for $($plan.App) (undone)"; return }
     # a debloat started from the shortcut is doing this already
-    $other = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { ($_.CommandLine -like "*-Launch*") -and $_.CreationDate -and (((Get-Date) - $_.CreationDate).TotalMinutes -lt 10) })
+    $other = @(Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction SilentlyContinue | Where-Object { ($_.CommandLine -like "*-Launch*") -and $_.CreationDate -and ([Math]::Abs(((Get-Date) - $_.CreationDate).TotalMinutes) -lt 10) })
     if ($other.Count -gt 0) { Write-Host "background: a debloat from the shortcut is already running"; return }
     Write-Host "background: debloating $($plan.App) (about $(Format-Size $plan.Bytes))"
     try { Invoke-Debloat -NoAsk } catch { $script:status = "stopped"; Write-Warn "background: stopped, $($_.Exception.Message)" }
@@ -2174,9 +2215,9 @@ function Invoke-Background {
 function Wait-FirstRun {
     if ($script:mainForm) { $script:busy = $false }   # the window may be closed while waiting
     $total    = @($keepModules).Count
-    $deadline = (Get-Date).AddMinutes(15)
+    $deadline = (Get-Elapsed) + 900
     $ready    = $false
-    while ((Get-Date) -lt $deadline) {
+    while ((Get-Elapsed) -lt $deadline) {
         if ($script:mainForm -and -not $script:mainForm.Visible) { break }                # window closed
         if (-not (Get-Process -Name "Discord" -ErrorAction SilentlyContinue)) { break }   # Discord closed
 
@@ -2198,8 +2239,8 @@ function Wait-FirstRun {
             if (-not (Get-DiscordBusyReason)) { $ready = $true; break }
             if ($script:lastWrite) {
                 # count down from the clock until the next check, so the number never skips
-                $next = (Get-Date).AddSeconds(2)
-                while ((Get-Date) -lt $next) {
+                $next = (Get-Elapsed) + 2
+                while ((Get-Elapsed) -lt $next) {
                     $left = Get-QuietLeft
                     if ($left -le 0) { break }
                     Show-Progress (70 + (30.0 * ($quietSeconds - $left) / $quietSeconds)) "Almost done, debloating in ${left}s..."
@@ -2207,7 +2248,7 @@ function Wait-FirstRun {
                 }
                 continue
             }
-            Show-Progress -1 "Discord is updating..."
+            Show-Progress -1 "Discord is still downloading its files, please wait..."
         }
         Start-SleepUi 1
     }
@@ -2260,9 +2301,10 @@ function Invoke-Launch {
         }
         "install-failed" {
             Close-Progress
-            $null = Show-Message "Discord could not be downloaded or installed automatically. The Discord download page will open so you can install it by hand, then use this shortcut again.`n`nLog: $env:TEMP\Discord-Debloater.log" 48
-            Start-Process "https://discord.com/download"
+            $null = Show-Message "Discord could not be downloaded or installed automatically. Your browser will download the installer instead. Run it, then use this shortcut again.`n`nLog: $env:TEMP\Discord-Debloater.log" 48
+            Start-Process $discordDownloadUrl
         }
+        "no-discord" { }   # asked, and the answer was no: nothing to open
         "done" {
             Show-Progress 100 "Starting Discord..."
             Start-Discord
@@ -2390,7 +2432,7 @@ $popupLock = Join-Path $env:TEMP "Discord-Debloater-popup.lock"
 
 function Test-PopupSlot {
     try {
-        if ((Test-Path $popupLock) -and (((Get-Date) - (Get-Item $popupLock).LastWriteTime).TotalSeconds -gt 300)) { Remove-Item $popupLock -Force -ErrorAction SilentlyContinue }
+        if ((Test-Path $popupLock) -and ([Math]::Abs(((Get-Date) - (Get-Item $popupLock).LastWriteTime).TotalSeconds) -gt 300)) { Remove-Item $popupLock -Force -ErrorAction SilentlyContinue }
         $fs = [System.IO.File]::Open($popupLock, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         $fs.Close()
         return $true
@@ -2631,6 +2673,20 @@ function Sync-OptionBoxes {
 }
 
 function Invoke-GuiInstall {
+    # No Discord yet: ask, install it, then go on with the debloater. After that the window waits for the login and
+    # debloats, so everything is ready in one go.
+    $fresh = $false
+    if (-not (Test-DiscordInstalled)) {
+        if (-not (Confirm-DiscordInstall)) { Show-Progress 0 "Nothing was installed. Discord is needed first."; return }
+        try { Invoke-Debloat -AskedInstall } catch { $script:status = "stopped"; $script:err = $_.Exception.Message }
+        if ($script:status -ne "installed") {
+            Show-Progress 0 "Discord could not be installed, so nothing was set up."
+            $why = if ($script:status -eq "stopped") { $script:err } else { "Check your internet connection and try again, or install Discord yourself and then click Install." }
+            $null = Show-Message "Discord could not be installed, so the debloater was not set up either.`n`n$why" 48
+            return
+        }
+        $fresh = $true
+    }
     Show-Progress -1 "Installing..."
     switch (Invoke-InstallAction) {
         "ok"       {
@@ -2643,13 +2699,19 @@ function Invoke-GuiInstall {
             }
             $signIn = ""
             if ($script:chkAuto.Checked -and (Update-SignInCheck | Select-Object -Last 1)) { $signIn = "`n`nSign-in cleanup is on." }
+            if ($fresh) {
+                Invoke-FirstRun   # waits for the login, debloats and opens Discord again
+                if ($script:status -eq "done") { $m = "Discord is installed and debloated. Open it from the desktop shortcut from now on." }
+                else                           { $m = "Discord and the debloater are installed. Discord is debloated when you open it from the desktop shortcut." }
+            }
             Show-Progress 100 $m
             $null = Show-Message "Install finished.`n`n$m$signIn" 64
         }
         "elevated" { Show-Progress 0 "Waiting for the administrator window..." }
         "denied"   {
-            Show-Progress 0 "Permission denied, nothing was installed."
-            $null = Show-Message "The install did not finish: permission was denied, so nothing was installed." 48
+            $what = if ($fresh) { "Discord was installed, but the debloater was not." } else { "Nothing was installed." }
+            Show-Progress 0 "Permission denied. $what"
+            $null = Show-Message "The install did not finish because permission was denied. $what`n`nClick Install to try again." 48
         }
         default    {
             Show-Progress 0 "Install failed. See %TEMP%\Discord-Debloater.log"
@@ -2723,6 +2785,7 @@ function Invoke-GuiDebloat {
         }
         "first-run-skipped" { Show-Progress 0 "Installed, not debloated yet. Log in, then click Debloat now." }
         "install-failed" { Show-Progress 0 "Could not install Discord. Get it from discord.com/download" }
+        "no-discord"     { Show-Progress 0 "Discord isn't installed, so there is nothing to debloat." }
         "skipped"        { Show-Progress 0 "Cancelled. Discord is still open, nothing was changed." }
         default          { Show-Progress 0 "Stopped: $($script:err)" }
     }
@@ -3071,7 +3134,7 @@ function Show-MainWindow {
     $script:tip.SetToolTip($script:seg, "Pick the Discord you use: its own settings are shown below.`nThis only chooses which settings you see. Which client Discord opens is set in Discord's own settings.`nSettings of the other client keep their value.")
 
     # ---- Status and progress (their position follows the settings card) ----
-    $status = New-Label $f "Ready." 20 472 $script:cGray 9 $false
+    $status = New-Label $f $(if (Test-DiscordInstalled) { "Ready." } else { "Discord isn't installed yet. Install can download it for you." }) 20 472 $script:cGray 9 $false
     $status.AutoSize     = $false
     $status.AutoEllipsis = $true
     $status.Size         = New-Object System.Drawing.Size(440, 22)
